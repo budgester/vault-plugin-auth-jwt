@@ -139,6 +139,33 @@ func pathOIDC(b *jwtAuthBackend) []*framework.Path {
 				},
 			},
 		},
+		{
+			Pattern: `oidc/logout_url`,
+
+			DisplayAttrs: &framework.DisplayAttributes{
+				OperationPrefix: operationPrefixJWTOIDC,
+				OperationVerb:   "request",
+				OperationSuffix: "logout-url",
+			},
+
+			Fields: map[string]*framework.FieldSchema{
+				"id_token_hint": {
+					Type:        framework.TypeString,
+					Description: "Optional: the ID token received at login, passed to the OIDC provider as a hint to identify the session to terminate.",
+				},
+				"post_logout_redirect_uri": {
+					Type:        framework.TypeString,
+					Description: "Optional: URI to redirect to after logout. Overrides the post_logout_redirect_uri set in config. Must be registered in the provider's allowed post-logout redirect URIs.",
+				},
+			},
+
+			Operations: map[logical.Operation]framework.OperationHandler{
+				logical.UpdateOperation: &framework.PathOperation{
+					Callback: b.logoutURL,
+					Summary:  "Request a logout URL to terminate an OIDC session at the provider.",
+				},
+			},
+		},
 	}
 }
 
@@ -536,6 +563,66 @@ func (b *jwtAuthBackend) verifyOIDCRequest(stateID string) *oidcRequest {
 	}
 
 	return nil
+}
+
+// logoutURL builds and returns an RP-Initiated Logout URL for the configured
+// OIDC provider. The caller should redirect the user's browser to this URL to
+// terminate their session at the provider (e.g. Keycloak). This mirrors the
+// pattern used by authURL: Vault constructs the URL and the client navigates to it.
+func (b *jwtAuthBackend) logoutURL(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+	config, err := b.config(ctx, req.Storage)
+	if err != nil {
+		return nil, err
+	}
+	if config == nil {
+		return logical.ErrorResponse(errLoginFailed + " Could not load configuration."), nil
+	}
+	if config.authType() != OIDCFlow {
+		return logical.ErrorResponse(errNotOIDCFlow), nil
+	}
+
+	endSession := config.OIDCLogoutURL
+	if endSession == "" {
+		endSession, err = fetchEndSessionEndpoint(ctx, config.OIDCDiscoveryURL, config.OIDCDiscoveryCAPEM)
+		if err != nil {
+			return nil, fmt.Errorf("error fetching end_session_endpoint: %w", err)
+		}
+		if endSession == "" {
+			return logical.ErrorResponse("OIDC provider does not advertise an end_session_endpoint; set oidc_logout_url in config"), nil
+		}
+	}
+
+	logoutURI, err := url.Parse(endSession)
+	if err != nil {
+		return logical.ErrorResponse("invalid logout URL %q: %s", endSession, err), nil
+	}
+
+	q := logoutURI.Query()
+
+	if hint := d.Get("id_token_hint").(string); hint != "" {
+		// id_token_hint is preferred: it identifies both the client and the session.
+		q.Set("id_token_hint", hint)
+	} else {
+		// Without id_token_hint, Keycloak requires client_id to identify which
+		// client is initiating the logout.
+		q.Set("client_id", config.OIDCClientID)
+	}
+
+	redirectURI := d.Get("post_logout_redirect_uri").(string)
+	if redirectURI == "" {
+		redirectURI = config.PostLogoutRedirectURI
+	}
+	if redirectURI != "" {
+		q.Set("post_logout_redirect_uri", redirectURI)
+	}
+
+	logoutURI.RawQuery = q.Encode()
+
+	return &logical.Response{
+		Data: map[string]interface{}{
+			"logout_url": logoutURI.String(),
+		},
+	}, nil
 }
 
 func isLocalAddr(hostname string) bool {

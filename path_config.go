@@ -9,8 +9,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/asn1"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -110,6 +112,14 @@ func pathConfig(b *jwtAuthBackend) *framework.Path {
 					Name:  "Namespace in OIDC state",
 					Value: true,
 				},
+			},
+			"oidc_logout_url": {
+				Type:        framework.TypeString,
+				Description: "Optional override for the OIDC provider's end-session endpoint. If not set, the end_session_endpoint from OIDC discovery is used automatically.",
+			},
+			"post_logout_redirect_uri": {
+				Type:        framework.TypeString,
+				Description: "URI to redirect users to after they log out at the OIDC provider. Must be registered in the provider's allowed post-logout redirect URIs.",
 			},
 			"unsupported_critical_cert_extensions": {
 				Type:        framework.TypeCommaStringSlice,
@@ -218,6 +228,8 @@ func (b *jwtAuthBackend) pathConfigRead(ctx context.Context, req *logical.Reques
 			"provider_config":                      providerConfig,
 			"namespace_in_state":                   config.NamespaceInState,
 			"unsupported_critical_cert_extensions": config.UnsupportedCriticalCertExtensions,
+			"oidc_logout_url":                      config.OIDCLogoutURL,
+			"post_logout_redirect_uri":             config.PostLogoutRedirectURI,
 		},
 	}
 
@@ -241,6 +253,8 @@ func (b *jwtAuthBackend) pathConfigWrite(ctx context.Context, req *logical.Reque
 		BoundIssuer:                       d.Get("bound_issuer").(string),
 		ProviderConfig:                    d.Get("provider_config").(map[string]interface{}),
 		UnsupportedCriticalCertExtensions: d.Get("unsupported_critical_cert_extensions").([]string),
+		OIDCLogoutURL:                     d.Get("oidc_logout_url").(string),
+		PostLogoutRedirectURI:             d.Get("post_logout_redirect_uri").(string),
 	}
 
 	// Check if the config already exists, to determine if this is a create or
@@ -513,6 +527,8 @@ type jwtConfig struct {
 	OIDCClientSecret                  string                 `json:"oidc_client_secret"`
 	OIDCResponseMode                  string                 `json:"oidc_response_mode"`
 	OIDCResponseTypes                 []string               `json:"oidc_response_types"`
+	OIDCLogoutURL                     string                 `json:"oidc_logout_url"`
+	PostLogoutRedirectURI             string                 `json:"post_logout_redirect_uri"`
 	JWKSURL                           string                 `json:"jwks_url"`
 	JWKSCAPEM                         string                 `json:"jwks_ca_pem"`
 	JWKSPairs                         []interface{}          `json:"jwks_pairs"`
@@ -525,6 +541,60 @@ type jwtConfig struct {
 	UnsupportedCriticalCertExtensions []string               `json:"unsupported_critical_cert_extensions"`
 
 	ParsedJWTPubKeys []crypto.PublicKey `json:"-"`
+}
+
+// oidcDiscoveryDoc holds the subset of fields from an OIDC discovery document
+// that the plugin needs beyond what the cap library already handles.
+type oidcDiscoveryDoc struct {
+	EndSessionEndpoint string `json:"end_session_endpoint"`
+}
+
+// fetchEndSessionEndpoint retrieves the end_session_endpoint from the OIDC
+// provider's discovery document. Returns an empty string (no error) if the
+// provider does not advertise one.
+func fetchEndSessionEndpoint(ctx context.Context, discoveryURL, caPEM string) (string, error) {
+	wellKnown := strings.TrimRight(discoveryURL, "/") + "/.well-known/openid-configuration"
+
+	var transport http.RoundTripper
+	if caPEM != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM([]byte(caPEM)) {
+			return "", errors.New("failed to parse oidc_discovery_ca_pem")
+		}
+		transport = &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool},
+		}
+	} else {
+		transport = cleanhttp.DefaultPooledTransport()
+	}
+
+	client := &http.Client{Transport: transport}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wellKnown, nil)
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("discovery request returned status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+
+	var doc oidcDiscoveryDoc
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return "", err
+	}
+
+	return doc.EndSessionEndpoint, nil
 }
 
 const (

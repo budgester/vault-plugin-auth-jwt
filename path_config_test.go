@@ -35,6 +35,8 @@ func TestConfig_JWT_Read(t *testing.T) {
 		"provider_config":                      map[string]interface{}{},
 		"namespace_in_state":                   false,
 		"unsupported_critical_cert_extensions": []string{},
+		"oidc_logout_url":                      "",
+		"post_logout_redirect_uri":             "",
 	}
 
 	req := &logical.Request{
@@ -263,6 +265,8 @@ func TestConfig_JWKS_Update(t *testing.T) {
 		"provider_config":                      map[string]interface{}{},
 		"namespace_in_state":                   false,
 		"unsupported_critical_cert_extensions": []string{},
+		"oidc_logout_url":                      "",
+		"post_logout_redirect_uri":             "",
 	}
 
 	req := &logical.Request{
@@ -395,6 +399,8 @@ func TestConfig_JWKS_Pairs_Update(t *testing.T) {
 		"provider_config":                      map[string]interface{}{},
 		"namespace_in_state":                   false,
 		"unsupported_critical_cert_extensions": []string{},
+		"oidc_logout_url":                      "",
+		"post_logout_redirect_uri":             "",
 	}
 
 	req := &logical.Request{
